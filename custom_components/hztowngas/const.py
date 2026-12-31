@@ -37,6 +37,14 @@ CLIENT_ID_PREFIX = "pe92a8wechat"
 DEFAULT_CLIENT_ID = ""
 
 SIGN_SALT = "hbasesoft.com-prod"
+
+# 港华网关 2026-12 起对带令牌的查询启用 H5 v2 签名 + 响应加密（encryptData，AES-256-ECB）。
+# 密钥是固定的，与用户 OAuth 凭据无关；旧签名只保留给公共接口（orgList / orgList 等）。
+H5_V2_KEY = "ABEAC07D3C28C1BEF9E730002C753ED4"  # md5("1234567890123456").upper()
+
+# 这些错误码表示令牌失效，应刷新令牌后重试
+AUTH_ERROR_CODES = frozenset({"20001", "40058"})
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI "

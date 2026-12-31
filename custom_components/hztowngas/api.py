@@ -5,21 +5,27 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
+import secrets
 import ssl
 import time
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import aiohttp
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .const import (
     API_PATH,
+    AUTH_ERROR_CODES,
     CLIENT_ID_PREFIX,
     DEFAULT_CLIENT_ID,
     DEFAULT_HOST,
+    H5_V2_KEY,
     OAUTH_PATH,
     SIGN_SALT,
     USER_AGENT,
@@ -178,6 +184,43 @@ def _sign(params: dict[str, Any]) -> str:
     return _md5(raw + SIGN_SALT).upper()
 
 
+def _cbs_query(params: dict[str, Any] | None, *, v2: bool) -> str:
+    """给每次 GET 单独签名（含重试）——v2 用于带令牌的查询。
+
+    v2 公式：sign = md5(timestamp + nonce + H5_V2_KEY).upper()（与用户 OAuth 凭据无关）。
+    """
+    timestamp = int(time.time() * 1000)
+    query: dict[str, Any] = dict(params or {}, timestamp=timestamp)
+    if v2:
+        nonce = secrets.token_hex(8)
+        query["nonce"] = nonce
+        query["sign"] = _md5(f"{timestamp}{nonce}{H5_V2_KEY}").upper()
+    else:
+        query["sign"] = _sign(query)
+    return urlencode(query)
+
+
+def _cbs_response(body: str) -> dict[str, Any]:
+    """解析普通 JSON 或 v2 加密信封 {encryptData: base64(AES-256-ECB)}。"""
+    try:
+        payload = json.loads(body)
+        if isinstance(payload, dict) and "encryptData" in payload:
+            encoded = payload["encryptData"]
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("empty encryptData")
+            aes = algorithms.AES(H5_V2_KEY.encode("ascii"))
+            decoder = Cipher(aes, modes.ECB()).decryptor()
+            blocks = decoder.update(base64.b64decode(encoded))
+            blocks += decoder.finalize()
+            unpad = padding.PKCS7(aes.block_size).unpadder()
+            payload = json.loads(unpad.update(blocks) + unpad.finalize())
+        if isinstance(payload, dict):
+            return payload
+    except Exception:  # noqa: BLE001 — 解密/解析失败按无效响应处理
+        _LOGGER.debug("无法解析网关响应（长度 %d）", len(body or ""))
+    raise ValueError("Invalid TownGas CBS response")
+
+
 class TownGasApi:
     """Lightweight async API wrapper for TownGas VCC."""
 
@@ -313,47 +356,77 @@ class TownGasApi:
     #  Business API
     # ------------------------------------------------------------------
 
-    async def _cbs_get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Signed GET on /nv1/vcc-cbs/*."""
-        if not await self.ensure_token():
+    async def _cbs_get(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        with_token: bool = True,
+    ) -> dict[str, Any]:
+        """带签名 GET /nv1/vcc-cbs/*。
+
+        2026-12 起网关对带令牌的查询启用了 H5 v2：签名改为
+        md5(timestamp+nonce+固定密钥)，响应可能是 {encryptData: ...} 加密信封。
+        公共接口（无令牌，如 orgList）仍用旧签名。若某家分公司还不认 v2
+        （返回「验签失败」），自动回退旧签名重试一次。
+        """
+        if with_token and not await self.ensure_token():
             raise AuthError("无可用 access_token，且 refresh 失败")
 
-        def _build() -> tuple[str, dict[str, str]]:
-            """Build a freshly-signed URL + headers using the current token."""
-            ts = int(time.time() * 1000)
-            all_params: dict[str, Any] = {**(params or {}), "timestamp": ts}
-            all_params["sign"] = _sign(all_params)
-            built_url = f"https://{DEFAULT_HOST}{API_PATH}{path}?{urlencode(all_params)}"
-            built_headers = {
-                "User-Agent": USER_AGENT,
-                "Authorization": f"Bearer {self.access_token}",
-            }
-            return built_url, built_headers
+        v2 = with_token
+        refreshed = False
+        attempts = 0
+        while True:
+            attempts += 1
+            if attempts > 4:  # 极端情况兜底，避免死循环
+                raise AuthError("网关持续返回令牌错误")
 
-        url, headers = _build()
-        async with self._session.get(url, headers=headers, ssl=_SSL_CTX) as resp:
-            body = await resp.text()
-            try:
-                data = json.loads(body) if body else {}
-            except Exception:
-                data = {}
+            def _build() -> tuple[str, dict[str, str]]:
+                """Build a freshly-signed URL + headers using the current token."""
+                built_url = f"https://{DEFAULT_HOST}{API_PATH}{path}?{_cbs_query(params, v2=v2)}"
+                built_headers = {"User-Agent": USER_AGENT}
+                if with_token:
+                    built_headers["Authorization"] = f"Bearer {self.access_token}"
+                return built_url, built_headers
+
+            url, headers = _build()
+            async with self._session.get(url, headers=headers, ssl=_SSL_CTX) as resp:
+                status = resp.status
+                body = await resp.text()
+            data: dict[str, Any] = {}
+            if status != 401 and body:
+                try:
+                    data = _cbs_response(body)
+                except ValueError:
+                    data = {}
+
+            code = str(data.get("resultCode", "")).strip() if isinstance(data, dict) else ""
             _LOGGER.debug(
-                "CBS GET %s status=%s resp_keys=%s",
-                path, resp.status, list(data.keys()) if isinstance(data, dict) else "non-dict",
+                "CBS GET %s status=%s resultCode=%s resp_keys=%s",
+                path, status, code, list(data.keys()) if isinstance(data, dict) else "non-dict",
             )
-            if resp.status == 401:
-                _LOGGER.info("CBS 401，尝试 refresh token 后重试")
-                ok = await self.refresh_access_token()
-                if not ok:
+
+            # 令牌失效 → 刷新一次后重试
+            if with_token and (status == 401 or code in AUTH_ERROR_CODES):
+                if refreshed:
                     raise AuthError("access_token 过期且 refresh 失败")
-                # Rebuild URL + headers with fresh timestamp/sign and new token
-                retry_url, retry_headers = _build()
-                async with self._session.get(retry_url, headers=retry_headers, ssl=_SSL_CTX) as retry:
-                    return await retry.json(content_type=None)
-            if resp.status != 200:
+                if not await self.refresh_access_token():
+                    raise AuthError("access_token 过期且 refresh 失败")
+                refreshed = True
+                _LOGGER.info("CBS GET %s 返回 %s，刷新令牌后重试", path, status or code)
+                continue
+
+            # 该分公司不认新签名 → 回退旧签名
+            msg = str(data.get("resultMsg", "")) if isinstance(data, dict) else ""
+            if v2 and "验签失败" in msg:
+                _LOGGER.info("CBS GET %s 拒绝 v2 签名，回退旧签名重试", path)
+                v2 = False
+                continue
+
+            if status != 200:
                 _LOGGER.warning(
                     "CBS GET %s 非 200: status=%s body=%s",
-                    path, resp.status, (body or "")[:400],
+                    path, status, (body or "")[:400],
                 )
             return data
 
@@ -385,6 +458,42 @@ class TownGasApi:
         """GET /usersubs/getLoginUserInfo."""
         return await self._cbs_get("/usersubs/getLoginUserInfo")
 
+    async def get_org_list(self, client_id: str | None = None) -> list[dict[str, Any]]:
+        """GET /org/orgList — 按 clientId 查该分公司组织信息（公共接口，不需要令牌）。"""
+        cid = str(client_id or self.client_id or "").strip()
+        if not cid:
+            return []
+        result = await self._cbs_get(
+            "/org/orgList",
+            {"clientid": cid, "funCode": "", "lat": "", "lont": ""},
+            with_token=False,
+        )
+        datas = result.get("datas") if isinstance(result, dict) else None
+        return [x for x in datas if isinstance(x, dict)] if isinstance(datas, list) else []
+
+    async def resolve_org_info(self, client_id: str | None = None) -> dict[str, str] | None:
+        """返回该 clientId 对应分公司的 {orgId, orgCode, orgName}。"""
+        orgs = await self.get_org_list(client_id)
+        for org in orgs:
+            org_id = org.get("orgId")
+            if org_id:
+                return {
+                    "orgId": str(org_id).strip(),
+                    "orgCode": str(org.get("orgCode") or "").strip(),
+                    "orgName": str(org.get("orgName") or org.get("shortName") or "").strip(),
+                }
+        return None
+
+    async def query_bind_list(self, org_id: str) -> list[dict[str, Any]]:
+        """GET /usersubs/queryBindList — 按 orgId 列当前账号绑定的户号。"""
+        if not org_id:
+            return []
+        result = await self._cbs_get(
+            "/usersubs/queryBindList", {"isPay": "N", "orgId": org_id}
+        )
+        datas = result.get("datas") if isinstance(result, dict) else None
+        return [x for x in datas if isinstance(x, dict)] if isinstance(datas, list) else []
+
     async def fetch_account(self) -> dict[str, Any]:
         """用当前 token 问「我是谁、我名下有哪些户号」。
 
@@ -415,6 +524,27 @@ class TownGasApi:
             _LOGGER.debug("账号信息接口 %s 识别到户号 %s 个", path, len(found))
             if found:
                 return {"subs": found, "code": "", "msg": "", "path": path}
+
+        # 回退：老接口拿不到户号时，走 clientId → orgId → queryBindList 发现
+        try:
+            org = await self.resolve_org_info(self.client_id)
+            if org and org.get("orgId"):
+                rows = await self.query_bind_list(org["orgId"])
+                found = extract_subs({"datas": rows})
+                _LOGGER.debug(
+                    "queryBindList(orgId=%s) 识别到户号 %s 个", org["orgId"], len(found)
+                )
+                if found:
+                    return {
+                        "subs": found,
+                        "code": "",
+                        "msg": "",
+                        "path": "/usersubs/queryBindList",
+                    }
+        except AuthError:
+            raise
+        except Exception:  # noqa: BLE001 — 回退失败不影响原有报错
+            _LOGGER.debug("orgId 方式发现户号失败", exc_info=True)
 
         return {"subs": [], "code": first_code, "msg": first_msg, "path": ""}
 
